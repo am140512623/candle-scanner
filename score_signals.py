@@ -59,7 +59,7 @@ SUMMARY_FIELDS = ["bot", "total_signals", "scored", "took_profit",
 TP_STEP = 10        # percent between take-profit rungs
 TRAIL_PCT = 10      # pull-back from the peak rung that triggers the exit
 
-# (column suffix, days after the candle close) -- a separate, purely informational
+# (column suffix, days after the alert -- see scoring_start) -- a separate, purely informational
 # lens: where price sat at each age, regardless of the TP/stop verdict.
 HORIZONS = [("1d", 1), ("3d", 3), ("7d", 7), ("30d", 30), ("90d", 90), ("180d", 180)]
 
@@ -104,6 +104,23 @@ def close_on_or_after(hist, target_date):
     if sub.empty:
         return None
     return float(sub["Close"].iloc[0])
+
+
+def scoring_start(row, candle_date):
+    """The last day that is NOT scored; bars after it count.
+
+    candle_date is the date the signal candle OPENED. For intraday candles that is
+    the alert day itself, but a weekly candle opens on Monday and a monthly one on
+    the 1st, and the alert only fires once that candle has closed (days or weeks
+    later). Scoring from candle_date would count the pattern's own bars -- before
+    anyone could have acted -- as if they came after the alert. So start from the
+    day before the alert (the candle has closed by then), never earlier than the
+    candle itself."""
+    try:
+        alert = datetime.date.fromisoformat(row.get("alert_date") or "")
+    except ValueError:
+        return candle_date
+    return max(candle_date, alert - datetime.timedelta(days=1))
 
 
 def evaluate_trade(hist, candle_date, entry, stop_level, direction="long"):
@@ -198,7 +215,7 @@ def evaluate_trade(hist, candle_date, entry, stop_level, direction="long"):
 
 def score_one(row, hist):
     """Score one signal: the TP/stop verdict plus informational horizon changes."""
-    candle_date = datetime.date.fromisoformat(row["candle_date"])
+    start = scoring_start(row, datetime.date.fromisoformat(row["candle_date"]))
     entry = float(row["entry_close"])
     stop_level = float(row["stop_level"]) if row.get("stop_level") else 0.0
     direction = row.get("direction") or "long"   # pre-column rows are all long
@@ -212,7 +229,7 @@ def score_one(row, hist):
         out[col] = ""
         if hist is None or entry <= 0:
             continue
-        price = close_on_or_after(hist, candle_date + datetime.timedelta(days=days))
+        price = close_on_or_after(hist, start + datetime.timedelta(days=days))
         if price is None:
             continue  # not enough time has passed yet
         out[col] = f"{(price - entry) / entry * 100:+.2f}"
@@ -220,7 +237,7 @@ def score_one(row, hist):
     out["last_chg"] = last_chg
 
     # The verdict: which came first, a take-profit target or the stop?
-    out.update(evaluate_trade(hist, candle_date, entry, stop_level, direction))
+    out.update(evaluate_trade(hist, start, entry, stop_level, direction))
     return out
 
 
