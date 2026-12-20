@@ -326,13 +326,51 @@ def _coingecko_top_crypto(n):
     return tickers
 
 
-def get_us_stocks_with_caps():
-    """Every US-listed stock with a market cap, from the free Nasdaq screener.
+# Main US exchanges only (Nasdaq GS/GM/CM, NYSE, NYSE American, NYSE Arca, Cboe BZX); no OTC.
+_US_EXCHANGES = ["NMS", "NGM", "NCM", "NYQ", "ASE", "PCX", "BTS"]
+MIN_STOCK_CAP = 250e6   # smallest tier (stock_small) starts here
 
-    One HTTP call, no API key. Returns a list of (yahoo_symbol, market_cap_usd)
-    sorted biggest-cap first. Used by the segmented cap-tier bots to slice the
-    market into Mega / Large / Mid / Small buckets.
+
+def _yahoo_us_stocks_with_caps(min_cap=MIN_STOCK_CAP, page=250):
+    """US stocks above min_cap from Yahoo's screener (same source as our price data).
+
+    Paged 250 at a time. Returns {yahoo_symbol: market_cap_usd}.
     """
+    from yfinance import EquityQuery as Q
+    query = Q("and", [
+        Q("eq", ["region", "us"]),
+        Q("is-in", ["exchange"] + _US_EXCHANGES),
+        Q("gt", ["intradaymarketcap", min_cap]),
+    ])
+    out, offset, total = {}, 0, None
+    while total is None or offset < total:
+        res = None
+        for attempt in range(3):
+            try:
+                res = yf.screen(query, size=page, offset=offset,
+                                sortField="intradaymarketcap", sortAsc=False)
+                break
+            except Exception as e:  # network blip: back off and retry
+                print(f"  Yahoo screener page {offset} failed ({e}); retry {attempt + 1}/3")
+                time.sleep(3 * (attempt + 1))
+        if res is None:
+            raise RuntimeError(f"Yahoo screener failed at offset {offset}")
+        total = res.get("total") or 0
+        quotes = res.get("quotes") or []
+        if not quotes:
+            break
+        for q in quotes:
+            sym = (q.get("symbol") or "").strip().upper()
+            cap = q.get("marketCap") or 0
+            if sym and cap > 0 and q.get("quoteType", "EQUITY") == "EQUITY":
+                out[sym] = float(cap)
+        offset += len(quotes)
+        time.sleep(0.5)
+    return out
+
+
+def _nasdaq_us_stocks_with_caps():
+    """Fallback: the free Nasdaq screener (blocked/timing out since 17 Dec 2026)."""
     headers = {"User-Agent": "Mozilla/5.0 (scanner)", "Accept": "application/json"}
     resp = requests.get(
         "https://api.nasdaq.com/api/screener/stocks",
@@ -355,6 +393,24 @@ def get_us_stocks_with_caps():
         # Nasdaq uses '/' or '.' for share classes; Yahoo uses '-' (BRK/B -> BRK-B).
         yahoo = sym.replace("/", "-").replace(".", "-")
         out[yahoo] = cap   # dedupe; last write wins
+    return out
+
+
+def get_us_stocks_with_caps():
+    """Every US-listed stock (>= $250M) with its market cap.
+
+    Source: Yahoo's screener; the Nasdaq screener is only a fallback (it stopped
+    answering GitHub runners on 17 Dec 2026). Returns a list of
+    (yahoo_symbol, market_cap_usd) sorted biggest-cap first. Used by the
+    segmented cap-tier bots to slice the market into Mega / Large / Mid / Small.
+    """
+    try:
+        out = _yahoo_us_stocks_with_caps()
+        if len(out) < 1000:
+            raise RuntimeError(f"only {len(out)} stocks from Yahoo")
+    except Exception as e:
+        print(f"  Yahoo stock list failed ({e}); trying Nasdaq screener")
+        out = _nasdaq_us_stocks_with_caps()
     return sorted(out.items(), key=lambda kv: kv[1], reverse=True)
 
 
