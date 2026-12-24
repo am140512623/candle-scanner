@@ -404,13 +404,40 @@ def get_us_stocks_with_caps():
     (yahoo_symbol, market_cap_usd) sorted biggest-cap first. Used by the
     segmented cap-tier bots to slice the market into Mega / Large / Mid / Small.
     """
+    # One job runs several scan steps; each used to ask Yahoo again and the 2nd ask
+    # often got HTTP 401 (rate limit) -> hourly failure emails. So the first good
+    # list is saved to a file and reused for 12h; it is also the last resort if
+    # both Yahoo and Nasdaq fail.
+    import json
+    cache = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".us_stock_universe.json")
+    cached = None
+    try:
+        with open(cache) as f:
+            cached = json.load(f)
+        if time.time() - cached["ts"] < 12 * 3600 and len(cached["caps"]) >= 1000:
+            return sorted(cached["caps"].items(), key=lambda kv: kv[1], reverse=True)
+    except (OSError, ValueError, KeyError, TypeError):
+        cached = None
     try:
         out = _yahoo_us_stocks_with_caps()
         if len(out) < 1000:
             raise RuntimeError(f"only {len(out)} stocks from Yahoo")
     except Exception as e:
         print(f"  Yahoo stock list failed ({e}); trying Nasdaq screener")
-        out = _nasdaq_us_stocks_with_caps()
+        try:
+            out = _nasdaq_us_stocks_with_caps()
+            if len(out) < 1000:
+                raise RuntimeError(f"only {len(out)} stocks from Nasdaq")
+        except Exception as e2:
+            if not cached:
+                raise
+            print(f"  Nasdaq stock list failed ({e2}); using saved list")
+            out = cached["caps"]
+    try:
+        with open(cache, "w") as f:
+            json.dump({"ts": time.time(), "caps": out}, f)
+    except OSError:
+        pass
     return sorted(out.items(), key=lambda kv: kv[1], reverse=True)
 
 
